@@ -7,8 +7,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import LabelEncoder
 import shutil
 
-# --- Force CPU execution for stability ---
-tf.config.set_visible_devices([], 'GPU')
+
 
 # --- Path Setup ---
 # Add the project root to the Python path to allow importing from 'app'
@@ -17,15 +16,17 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from app.core.simulation.engine import Wafer, DefectGenerator
-from app.core.analysis.ml import create_density_map
-
-# --- Configuration ---
-NUM_SAMPLES_PER_CLASS = 200  # Number of wafers to generate for each defect type
-GRID_SIZE = 64  # Must match the input size of the CNN
-EPOCHS = 20
-BATCH_SIZE = 32
-MODEL_DIR = os.path.join(project_root, "app", "models")
-MODEL_PATH = os.path.join(MODEL_DIR, "wafer_classifier.h5")
+from app.core.analysis.ml import preprocess_wafers_for_cnn
+from app.config import (
+    NUM_SAMPLES_PER_CLASS,
+    GRID_SIZE,
+    EPOCHS,
+    BATCH_SIZE,
+    MODEL_DIR,
+    MODEL_PATH,
+    CLASSES_PATH,
+    FORCE_CPU
+)
 
 def generate_labeled_data():
     """
@@ -95,61 +96,55 @@ def create_cnn_model(input_shape, num_classes):
 def main():
     """Main training pipeline."""
     
-    # --- 1. Verify GPU ---
-    print("--- Verifying TensorFlow and GPU Setup ---")
-    print(f"TensorFlow Version: {tf.__version__}")
-    gpu_devices = tf.config.list_physical_devices('GPU')
-    if gpu_devices:
-        print(f"Found GPU: {gpu_devices[0]}")
-        tf.config.experimental.set_memory_growth(gpu_devices[0], True)
+    # --- 0. Argument Parsing ---
+    import argparse
+    parser = argparse.ArgumentParser(description="Train the wafer map defect classifier.")
+    parser.add_argument("--epochs", type=int, default=EPOCHS,
+                        help=f"Number of training epochs (default: {EPOCHS}).")
+    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE,
+                        help=f"Training batch size (default: {BATCH_SIZE}).")
+    args = parser.parse_args()
+
+    # --- 1. Verify GPU / Force CPU ---
+    if FORCE_CPU:
+        tf.config.set_visible_devices([], 'GPU')
+        print("--- FORCE_CPU is True: Forcing CPU execution. ---")
     else:
-        print("No GPU found. Training will proceed on CPU.")
+        print("--- Verifying TensorFlow and GPU Setup ---")
+        gpu_devices = tf.config.list_physical_devices('GPU')
+        if gpu_devices:
+            print(f"Found GPU: {gpu_devices[0]}")
+            tf.config.experimental.set_memory_growth(gpu_devices[0], True)
+        else:
+            print("No GPU found. Training will proceed on CPU.")
     print("-" * 40)
 
-    # --- 2. Generate Data ---
-    wafers, labels, class_names = generate_labeled_data()
-    
-    # --- 3. Preprocess Data ---
-    print("Preprocessing data (creating density maps)...")
-    # Create density maps
-    density_maps = np.array([create_density_map(w, grid_size=GRID_SIZE) for w in wafers])
-    
-    # Reshape for CNN input: (samples, height, width, channels)
-    X = density_maps.reshape((-1, GRID_SIZE, GRID_SIZE, 1))
-    
-    # Normalize pixel values from [0, max] to [0, 1]
-    X = X / np.max(X)
-    
+    # --- 2. Data Generation ---
+    wafers, labels, pattern_names = generate_labeled_data()
+
+    # --- 3. Preprocessing ---
+    X = preprocess_wafers_for_cnn(wafers, grid_size=GRID_SIZE)
+
     # Encode labels
-    label_encoder = LabelEncoder()
-    y_integer = label_encoder.fit_transform(labels)
-    y_categorical = tf.keras.utils.to_categorical(y_integer)
-    
-    num_classes = len(class_names)
-    
-    # Save the label encoder classes for later use in the dashboard
-    if not os.path.exists(MODEL_DIR):
-        os.makedirs(MODEL_DIR)
-    np.save(os.path.join(MODEL_DIR, 'classifier_classes.npy'), label_encoder.classes_)
+    le = LabelEncoder()
+    y_encoded = le.fit_transform(labels)
+    y_categorical = tf.keras.utils.to_categorical(y_encoded)
 
-    print(f"Data shape: {X.shape}")
-    print(f"Labels shape: {y_categorical.shape}")
-    print(f"Found {num_classes} classes: {', '.join(class_names)}")
+    # Save classes map
+    np.save(CLASSES_PATH, le.classes_)
+    print(f"Saved class labels to {CLASSES_PATH}")
 
-    # --- 4. Split Data ---
-    print("Splitting data into training and validation sets...")
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y_categorical, test_size=0.2, random_state=42, stratify=y_categorical
-    )
+    # Split data
+    X_train, X_val, y_train, y_val = train_test_split(X, y_categorical, test_size=0.2, random_state=42)
 
-    # --- 5. Build, Train, and Save Model ---
-    model = create_cnn_model(input_shape=(GRID_SIZE, GRID_SIZE, 1), num_classes=num_classes)
-    
+    # --- 4. Model Creation ---
+    model = create_cnn_model(input_shape=(GRID_SIZE, GRID_SIZE, 1), num_classes=len(pattern_names))
+
     print("Starting model training...")
     history = model.fit(
         X_train, y_train,
-        epochs=EPOCHS,
-        batch_size=BATCH_SIZE,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
         validation_data=(X_val, y_val)
     )
     

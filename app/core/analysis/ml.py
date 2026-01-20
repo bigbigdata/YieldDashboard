@@ -11,6 +11,9 @@ from sklearn.neighbors import NearestNeighbors
 from joblib import Parallel, delayed
 from kneed import KneeLocator
 
+from app.config import GRID_SIZE
+
+
 def get_wafer_features(wafers):
     """
     Extracts the flattened binary defect map from each wafer to use as features.
@@ -116,7 +119,7 @@ def apply_hdbscan_clustering(wafers, features):
     for wafer, label in zip(wafers, labels):
         wafer.cluster_label = int(label)
 
-def create_density_map(wafer, grid_size=64, sigma=1.5):
+def create_density_map(wafer, grid_size=GRID_SIZE, sigma=1.5):
     """
     Converts wafer defect data into a 2D density map.
 
@@ -149,6 +152,30 @@ def create_density_map(wafer, grid_size=64, sigma=1.5):
 
 # --- CNN Classification ---
 
+def preprocess_wafers_for_cnn(wafers, grid_size=GRID_SIZE):
+    """
+    Takes a list of Wafer objects and prepares them for CNN classification.
+    
+    This involves creating density maps, reshaping for the CNN input, and normalizing.
+    
+    Args:
+        wafers (list): A list of Wafer objects.
+        grid_size (int): The grid size for the density maps.
+
+    Returns:
+        np.ndarray: A preprocessed batch of wafer data ready for the CNN.
+    """
+    # Create density maps
+    density_maps = np.array([create_density_map(w, grid_size=grid_size) for w in wafers])
+    
+    # Reshape for CNN input: (samples, height, width, channels)
+    X = density_maps.reshape((-1, grid_size, grid_size, 1))
+    
+    # Normalize pixel values from [0, max] to [0, 1]
+    X = X / np.max(X) if np.max(X) > 0 else X
+    
+    return X
+
 def load_classifier_model(model_path):
     """
     Loads the trained Keras model.
@@ -171,7 +198,7 @@ def load_classifier_model(model_path):
             print(f"Error building classifier model on load: {e}")
     return model
 
-def classify_wafers(wafers, model, class_names, grid_size=64):
+def classify_wafers(wafers, model, class_names, grid_size=GRID_SIZE):
     """
     Classifies a list of wafers using the provided CNN model.
     Assigns `classification_label` and `classification_confidence` to each wafer.
@@ -185,12 +212,8 @@ def classify_wafers(wafers, model, class_names, grid_size=64):
 
     print(f"Classifying {len(wafers)} wafers...")
     
-    # Create density maps for all wafers
-    density_maps = np.array([create_density_map(w, grid_size=grid_size) for w in wafers])
-    
-    # Reshape for CNN input and normalize
-    X = density_maps.reshape((-1, grid_size, grid_size, 1))
-    X = X / np.max(X) if np.max(X) > 0 else X
+    # Preprocess the wafer data for the CNN
+    X = preprocess_wafers_for_cnn(wafers, grid_size=grid_size)
 
     # Get predictions
     predictions = model.predict(X)
